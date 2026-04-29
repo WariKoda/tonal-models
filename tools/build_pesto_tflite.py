@@ -2,41 +2,59 @@
 """Build PESTO.tflite from the Sony CSL Paris PyTorch checkpoints.
 
 PESTO (`https://github.com/SonyCSLParis/pesto`) ships PyTorch
-checkpoints and a documented ONNX export step; converting those to
-TFLite is this script's job.
-
-**Status: skeleton.** The conversion path is straightforward in
-principle (PyTorch → ONNX → TFLite via ``onnx2tf`` or ``onnx-tf``),
-but PESTO's published decoder constants (CQT bin base, bin step,
-sample rate) need to be inspected once a converted model is in hand
-so the matching engine in the Tonal app can be filled in. Until
-then this script intentionally fails fast with a clear message
+checkpoints. Converting them to TFLite is more involved than the
+CREPE pipeline; this script captures the open work in one place
 rather than producing a half-working artefact.
 
-Usage when ready::
+**Status: blocked.** Investigated 2026-04-29.
 
-    python tools/build_pesto_tflite.py \\
-        --checkpoint mir-1k_g7_44100_1024 \\
-        --out build/pesto.tflite
+What we found:
 
-Conversion sequence::
+- ``pesto-pitch >= 2.0`` removed the ``realtime.export_onnx`` CLI
+  that older docs referenced. The current ``pesto`` CLI exposes
+  no ONNX export.
+- A naive ``torch.onnx.export`` (both ``dynamo=True`` and
+  ``dynamo=False``) on the loaded ``PESTO`` module trips on
+  internal cached buffers
+  (``RuntimeError: state_dict changed after running the tracer``).
+  PESTO's preprocessor + ``CropCQT`` carry tensors that require
+  ``torch.no_grad()`` re-entry plus explicit cache clearing for
+  the tracer to converge.
+- Even with a successful ONNX, the ``onnx2tf`` step needs the
+  HCQT-preprocessor (variable-length input, internal complex-number
+  ops) which onnx2tf 1.x lifts to ``select_tf_ops`` — that
+  re-introduces TF-flex kernels that ``tflite_flutter`` doesn't
+  bundle on Android.
+- PESTO emits four output tensors per inference (pitch,
+  confidence, CQT amplitude, full activation distribution) and the
+  reduction step ('alwa', 'argmax', 'mean') is parameterised at
+  load time. Picking the right reduction for Tonal is a separate
+  decision (CREPE-style argmax + 5-wide weighted mean is the
+  closest analogue but gives different cent estimates than PESTO's
+  own ALWA reduction).
 
-    1. ``pip install pesto-pitch torch onnx onnx2tf``
-    2. ``python -m realtime.export_onnx \\
-           --checkpoint <name> --out build/pesto.onnx``
-       (PESTO's own export CLI — see the upstream README.)
-    3. ``onnx2tf -i build/pesto.onnx -o build/pesto_saved_model``
-    4. ``python -c "import tensorflow as tf;
-        c = tf.lite.TFLiteConverter.from_saved_model(
-            'build/pesto_saved_model');
-        c.optimizations = [tf.lite.Optimize.DEFAULT];
-        c.target_spec.supported_types = [tf.float16];
-        open('build/pesto.tflite', 'wb').write(c.convert())"``
+A future, working pipeline likely looks like:
 
-After the ``.tflite`` is produced, fill in the constants in the
-Tonal app's ``PestoTflitePitchEngine`` (FMIN, BINS, CENT_BASE,
-CENT_STEP) by inspecting the SavedModel signature, then flip the
-catalogue entry from ``available: false`` to ``available: true``.
+    1. ``pip install pesto-pitch torch==<pinned> onnx onnx2tf``
+    2. Hand-roll a ``torch.jit.script`` wrapper that fixes
+       ``sr=44100`` and clears caches between calls — script,
+       don't trace.
+    3. ``torch.onnx.export(scripted_module, ...,
+       opset_version=17, dynamic_axes={'audio': {1: 'samples'},
+       'pitch': {1: 'frames'}, 'confidence': {1: 'frames'}})``.
+    4. ``onnx2tf -i pesto.onnx -o pesto_saved_model
+       --keep_ncw_or_nchw_or_ncdhw_input_names`` plus
+       a manual review of the resulting graph for
+       ``Flex*`` op fallbacks; replace any HCQT ops with
+       built-ins where possible.
+    5. ``tf.lite.TFLiteConverter.from_saved_model`` with
+       Float16 quantisation.
+    6. Validate against ``pesto.predict`` on a fixed input
+       (Hz must agree to ±1 cent on a sustained sine).
+
+Until that pipeline is implemented and validated, this script
+exits early so accidental invocations don't ship a broken TFLite
+to a Tonal release.
 
 License notes: PESTO is LGPL-3.0. The TFLite binary inherits the
 licence; redistribution must keep the upstream attribution.
@@ -51,10 +69,10 @@ from pathlib import Path
 
 def _build(checkpoint: str, output: Path) -> None:  # pragma: no cover
     sys.exit(
-        "PESTO conversion is not implemented yet — see the docstring "
-        "of this script for the manual sequence. Once the constants "
-        "in PestoTflitePitchEngine are filled in, replace this "
-        "early-exit with the actual conversion.\n\n"
+        "PESTO conversion is blocked — see the docstring of this "
+        "script for the open work. Until a validated pipeline "
+        "lands, do not flip `PitchEngineId.pestoTflite` in the "
+        "Tonal catalogue from `available: false` to `available: true`.\n\n"
         f"  checkpoint: {checkpoint}\n"
         f"  out:        {output}"
     )
@@ -64,8 +82,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--checkpoint",
-        default="mir-1k_g7_44100_1024",
-        help="PESTO checkpoint name passed to the upstream export CLI.",
+        default="mir-1k_g7",
+        help="PESTO checkpoint name (the only published one in "
+             "pesto-pitch 2.0+ is `mir-1k_g7`).",
     )
     parser.add_argument(
         "--out",
